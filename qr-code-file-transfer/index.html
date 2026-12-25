@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>QR Code File Transfer</title>
+    <script src="./vendor/qrcode.js"></script>
+    <script src="./vendor/StreamSaver.js"></script>
+  </head>
+  <body>
+    <a href="https://github.com/ohijiho/qr-code-file-transfer">What's this?</a>
+    <div id="output"></div>
+    <form>
+      <input type="file" id="input" multiple disabled />
+      <input type="submit" />
+    </form>
+
+    <script type="module">
+      import {
+        textEncoder,
+        textDecoder,
+        base64ToBytes,
+        bytesToBase64,
+        readAll,
+      } from "./util.mjs";
+      import { ToUint8ArrayStream, ThroughputStream } from "./stream.mjs";
+      import { DH } from "./crypto.mjs";
+      import { Host } from "./webrtc.mjs";
+      import { ControlSocket } from "./main.mjs";
+
+      (async () => {
+        const input = document.getElementById("input");
+        const output = document.getElementById("output");
+
+        function log(msg) {
+          const text = document.createElement("p");
+          text.innerText = msg;
+          output.appendChild(text);
+        }
+
+        document.forms[0].addEventListener("submit", (e) => {
+          e.preventDefault();
+        });
+
+        const dh = new DH();
+
+        async function listen() {
+          const wsurl = await Host.open();
+
+          const href = `${window.location.origin}${window.location.pathname}?wsurl=${encodeURIComponent(wsurl)}&pubkey=${bytesToBase64(await dh.publicKey)}`;
+          const div = document.createElement("p");
+          const link = document.createElement("a");
+          link.href = href;
+          link.innerText = "connect";
+          div.appendChild(link);
+          output.appendChild(div);
+
+          const qrcode = document.createElement("p");
+          new QRCode(qrcode, {
+            text: href,
+            correctLevel: QRCode.CorrectLevel.L,
+          });
+          output.appendChild(qrcode);
+
+          return Host.accept(wsurl);
+        }
+
+        const { pc, pk } = await (async () => {
+          const qm = new Map(
+            window.location.search
+              .substring(1)
+              .split("&")
+              .map((x) => {
+                const i = x.indexOf("=");
+                if (i === -1) return [x];
+                return [
+                  x.substring(0, i),
+                  decodeURIComponent(x.substring(i + 1)),
+                ];
+              }),
+          );
+
+          if (qm.has("wsurl")) {
+            const wsurl = qm.get("wsurl");
+            const pc = await Host.connect(wsurl);
+            return {
+              pc,
+              pk: base64ToBytes(qm.get("pubkey")),
+            };
+          }
+
+          const pc = await listen();
+          return { pc };
+        })();
+
+        log("connecting...");
+
+        const s = new ControlSocket(pc, dh, pk);
+        await s.start();
+
+        log("established");
+
+        input.disabled = false;
+
+        document.forms[0].addEventListener("submit", async () => {
+          const len = input.files.length;
+
+          await Promise.all(
+            [...input.files].map(async (file) => {
+              const { fileSent, checksumSent } = await s.sendFile(
+                { name: file.name },
+                file.stream(),
+              );
+              await Promise.all([fileSent, checksumSent]);
+            }),
+          );
+
+          log(`sent ${len} files`);
+        });
+
+        for (;;) {
+          const { metadata, readable } = await s.recvFile();
+
+          const fileStream = streamSaver.createWriteStream(metadata.name);
+
+          log(`receiving file: ${metadata.name}`);
+          const text = document.createElement("p");
+          output.appendChild(text);
+
+          readable
+            .pipeThrough(
+              new ThroughputStream(({ size, throughput }) => {
+                text.innerText = `${(size * 1e-6).toFixed(2)}MB, ${(throughput * 1e-6).toFixed(2)}MB/s`;
+              }),
+            )
+            .pipeThrough(new ToUint8ArrayStream())
+            .pipeTo(fileStream);
+        }
+      })();
+    </script>
+  </body>
+</html>
